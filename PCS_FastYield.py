@@ -609,7 +609,7 @@ def main():
         trans_tell_tel = Spectrum(wavelength=wave_instru, flux=trans_tell.flux*trans_tel.flux, R=np.fmax(trans_tell.R, trans_tel.R), T=None, lg=None, model=None, rv=None, vsini=None, sigma=None)
 
         # Background spectrum [ph/mas2/mn/µm] (from SkyCalc)
-        data_bkg         = fits.getdata(instru_dir / "skytable_background.fits")
+        data_bkg         = fits.getdata(get_sim_data_path() / "ELT" / "skytable_background.fits")
         wave_bkg         = data_bkg["lam"]  * 1e-3             # [nm] => [µm]
         background       = data_bkg["flux"] * 60 * S / 1000**2 # [ph/s/m2/µm/arcsec2] => [ph/mas2/mn/µm]
         background       = Spectrum(wavelength=wave_bkg, flux=background).interpolate_wavelength(wave_output=wave_instru, renorm=False, fill_value=(background[0], background[-1])) # [ph/mas2/mn/µm]
