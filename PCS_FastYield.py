@@ -97,9 +97,10 @@ def main():
     # One YAML file per concept in instrument_concepts/ (ifu_global, imager_global, concept_A_highres_vis_ifu, ...)
     # concept_name       = "ifu_global"
     # concept_name       = "imager_global"
-    concept_name       = "concept_A_highres_vis_ifu_band=VRIz"
+    # concept_name       = "concept_A_highres_vis_ifu_band=VRIz"
     # concept_name       = "concept_Ab_highres_nir_ifu_band=zYJ"
     # concept_name       = "concept_B_medres_nir_ifu"
+    concept_name       = "ifu_ELT_comparison"
     instrument_concept = fyh.load_instrument_concept(concept_name)
 
     # --- General parameters for the simulation ---
@@ -110,14 +111,14 @@ def main():
     SNR_thr            = 5                                     # Detection threshold
     exposure_time      = 10*60                                 # Total exposure time per planet [mn]
     force_new_calc     = False                                 # Forcing new simulations calculations
-    thermal_model      = "auto"                                # Model for the thermal spectrum of the planet ("auto", "None", "BT-Settl", "Exo-REM", "SONORA", "PICASO", "Saumon", etc.)
+    thermal_model      = "None"                                # Model for the thermal spectrum of the planet ("auto", "None", "BT-Settl", "Exo-REM", "SONORA", "PICASO", "Saumon", etc.)
     reflected_model    = "auto"                                # Model for the albedo of the planet ("auto", "tellurics", "flat", "PICASO")
     instru_type        = instrument_concept['instru_type']     # Type of instrument ("IFU" or "imager")
     post_processing    = instrument_concept['postproc']        # Post-processing method ("MM" or "DI")
     spatial_sampling   = 2                                                       # [px/FWHM] Number of pixel per spatial FWHM along 1 direction (spatial_sampling >= 2 => Nyquist spatial sampling)
     core_diameter_lD   = 2.4                                                     # [lambda/D] Diameter of the circular photometric aperture used to integrate the planetary signal
     A_FWHM             = np.pi*(core_diameter_lD*spatial_sampling/(2*1.029))**2  # [px] Effective number of pixels within the circular aperture (FWHM = 1.029 lambda/D) <=> aperture size on which the signal is integrated [px]
-    Rc                 = 1_000                                 # MM cut-off resolution (Rc~100 is enough to reach ~1e-8 with speckles only, Rc~1000 would allows to go further (more conservative))
+    Rc                 = 1_00                                  # MM cut-off resolution (Rc~100 is enough to reach ~1e-8 with speckles only, Rc~1000 would allows to go further (more conservative))
     filter_type        = "gaussian_fast"                       # MM filter type
     table_type         = "Archive"                             # "Archive": for all known exoplanets | "Simulated": TODO
 
@@ -223,14 +224,14 @@ def main():
         FoV_min          = instrument_concept['FoV_min']      # [mas]
         FoV_max          = instrument_concept['FoV_max']      # [mas]
         # Axis
-        R                = np.logspace(np.log10(R_min),       np.log10(R_max),       N) # i dim
-        l0               = np.linspace(l0_min,                l0_max,                N) # j dim
-        Dl               = np.linspace(Dl_min,                Dl_max,                N) # k dim [um]
-        r_WFE            = np.linspace(r_WFE_min,             r_WFE_max,             N) # l dim
-        IWA              = np.logspace(np.log10(IWA_min),     np.log10(IWA_max),     N) # m dim
-        trans_instru     = np.linspace(trans_instru_min,      trans_instru_max,      N) # n dim
-        sigma_m          = np.logspace(np.log10(sigma_m_min), np.log10(sigma_m_max), N) # o dim
-        FoV              = np.logspace(np.log10(FoV_min),     np.log10(FoV_max),     N) # p dim
+        R                = np.logspace(np.log10(R_min),            np.log10(R_max),            N) # i dim
+        l0               = np.linspace(l0_min,                     l0_max,                     N) # j dim
+        Dl               = np.logspace(np.log10(Dl_min),           np.log10(Dl_max),           N) # k dim [um]
+        r_WFE            = np.linspace(r_WFE_min,                  r_WFE_max,                  N) # l dim
+        IWA              = np.logspace(np.log10(IWA_min),          np.log10(IWA_max),          N) # m dim
+        trans_instru     = np.logspace(np.log10(trans_instru_min), np.log10(trans_instru_max), N) # n dim
+        sigma_m          = np.logspace(np.log10(sigma_m_min),      np.log10(sigma_m_max),      N) # o dim
+        FoV              = np.logspace(np.log10(FoV_min),          np.log10(FoV_max),          N) # p dim
         # Axis must have unique and sorted values
         R                = np.unique(R)
         l0               = np.unique(l0)
@@ -277,13 +278,13 @@ def main():
         FoV_min          = instrument_concept['FoV_min']      # [mas]
         FoV_max          = instrument_concept['FoV_max']      # [mas]
         # Axis
-        l0               = np.linspace(l0_min,                l0_max,                N) # j dim
-        Dl               = np.linspace(Dl_min,                Dl_max,                N) # k dim
-        r_WFE            = np.linspace(r_WFE_min,             r_WFE_max,             N) # l dim
-        IWA              = np.logspace(np.log10(IWA_min),     np.log10(IWA_max),     N) # m dim
-        trans_instru     = np.linspace(trans_instru_min,      trans_instru_max,      N) # n dim
-        sigma_m          = np.logspace(np.log10(sigma_m_min), np.log10(sigma_m_max), N) # o dim
-        FoV              = np.logspace(np.log10(FoV_min),     np.log10(FoV_max),     N) # p dim
+        l0               = np.linspace(l0_min,                     l0_max,                     N) # j dim
+        Dl               = np.logspace(np.log10(Dl_min),           np.log10(Dl_max),           N) # k dim [um]
+        r_WFE            = np.linspace(r_WFE_min,                  r_WFE_max,                  N) # l dim
+        IWA              = np.logspace(np.log10(IWA_min),          np.log10(IWA_max),          N) # m dim
+        trans_instru     = np.logspace(np.log10(trans_instru_min), np.log10(trans_instru_max), N) # n dim
+        sigma_m          = np.logspace(np.log10(sigma_m_min),      np.log10(sigma_m_max),      N) # o dim
+        FoV              = np.logspace(np.log10(FoV_min),          np.log10(FoV_max),          N) # p dim
         # Axis must have unique and sorted values
         l0               = np.unique(l0)
         Dl               = np.unique(Dl)
@@ -806,20 +807,20 @@ def main():
 
     # Define parameters and their names
     if instru_type == "IFU":
-        params         = [R,                           l0,                                                Dl,                                           r_WFE,                                 IWA,                                                       trans_instru,                                    100*sigma_m,                                        FoV]                     # params axis
-        params_ranges  = [R_plot,                      l0_plot,                                           Dl_plot,                                      r_WFE_plot,                            IWA_plot,                                                  trans_instru_plot,                               sigma_m_plot,                                       FoV_plot]                # Plot parameter selections (scalar, range or None)
-        params_priors  = ["log-uniform",               "uniform",                                         "uniform",                                    "uniform",                             "log-uniform",                                             "uniform",                                       "log-uniform",                                      "log-uniform"]           # params priors for marginalization
-        params_islog   = [True,                        False,                                             False,                                        False,                                 True,                                                      False,                                           True,                                               True]                    # params space (linspace or logspace)
-        params_isint   = [True,                        False,                                             False,                                        False,                                 False,                                                     False,                                           False,                                              True]                    # params rounded format
-        params_names   = ["R",                         "l0 [µm]",                                         "Dl [µm]",                                    "r_WFE",                               "IWA [lambda0/D]",                                         "trans_instru [e-/ph]",                          "sigma_m [%]",                                      "FoV [mas]"]             # params names
-        params_names_l = [r"$R$",                      r"$\lambda_0$  [µm]",                              r"$\Delta\lambda$ [µm]",                      r"$r_{\mathrm{WFE}}$",                 r"IWA [lambda0/D]",                                        r"$\gamma_{instru}$ [e-/ph]",                    r"$\sigma_m$ [%]",                                  r"$FoV$ [mas]"]          # params labels
+        params         = [R,                           l0,                                                Dl,                                           r_WFE,                                 IWA,                                                       trans_instru,                                    100*sigma_m,                                        FoV]                    # params axis
+        params_ranges  = [R_plot,                      l0_plot,                                           Dl_plot,                                      r_WFE_plot,                            IWA_plot,                                                  trans_instru_plot,                               sigma_m_plot,                                       FoV_plot]               # Plot parameter selections (scalar, range or None)
+        params_priors  = ["log-uniform",               "uniform",                                         "log-uniform",                                "uniform",                             "log-uniform",                                             "log-uniform",                                   "log-uniform",                                      "log-uniform"]          # params priors for marginalization
+        params_islog   = [True,                        False,                                             True,                                         False,                                 True,                                                      True,                                            True,                                               True]                   # params space (linspace or logspace)
+        params_isint   = [True,                        False,                                             False,                                        False,                                 False,                                                     False,                                           False,                                              True]                   # params rounded format
+        params_names   = ["R",                         "l0 [µm]",                                         "Dl [µm]",                                    "r_WFE",                               "IWA [lambda0/D]",                                         "trans_instru [e-/ph]",                          "sigma_m [%]",                                      "FoV [mas]"]            # params names
+        params_names_l = [r"$R$",                      r"$\lambda_0$  [µm]",                              r"$\Delta\lambda$ [µm]",                      r"$r_{\mathrm{WFE}}$",                 r"IWA [lambda0/D]",                                        r"$\gamma_{instru}$ [e-/ph]",                    r"$\sigma_m$ [%]",                                  r"$FoV$ [mas]"]         # params labels
         params_names_L = [r"Spectral resolution $R$",  r"Bandwidth central wavelength $\lambda_0$ [µm]",  r"Spectral bandwidth $\Delta\lambda$ [µm]",  r"Relative AO WFE $r_{\mathrm{WFE}}$", r"Coronagraph FPM radius [$\lambda_{0,\mathrm{band}}/D$]", r"Instrumental transmission $\gamma_{instru}$",  rf"{residuals} residual amplitude $\sigma_m$ [%]",  r"Field of View [mas]"]  # params detailed labels
 
     elif instru_type == "imager":
         params         = [l0,                                                Dl,                                         r_WFE,                                 IWA,                                                        trans_instru,                                    100*sigma_m,                                        FoV]                    # params axis
         params_ranges  = [l0_plot,                                           Dl_plot,                                    r_WFE_plot,                            IWA_plot,                                                   trans_instru_plot,                               sigma_m_plot,                                       FoV_plot]               # Plot parameter selections (scalar, range or None)
-        params_priors  = ["uniform",                                         "uniform",                                  "uniform",                             "log-uniform",                                              "uniform",                                       "log-uniform",                                      "log-uniform"]          # params priors for marginalization
-        params_islog   = [False,                                             False,                                      False,                                 True,                                                       False,                                           True,                                               True]                   # params space (linspace or logspace)
+        params_priors  = ["uniform",                                         "log-uniform",                              "uniform",                             "log-uniform",                                              "log-uniform",                                   "log-uniform",                                      "log-uniform"]          # params priors for marginalization
+        params_islog   = [False,                                             True,                                       False,                                 True,                                                       True,                                            True,                                               True]                   # params space (linspace or logspace)
         params_isint   = [False,                                             False,                                      False,                                 False,                                                      False,                                           False,                                              False]                  # params rounded format
         params_names   = ["l0 [µm]",                                         "Dl [µm]",                                  "r_WFE",                               "IWA [lambda0/D]",                                          "trans_instru",                                  "sigma_m [%]",                                      "FoV"]                  # params labels
         params_names_l = [r"$\lambda_0$ [µm]",                               r"$\Delta\lambda$ [µm]",                    r"$r_{\mathrm{WFE}}$",                 r"$IWA$ [$\lambda_{0,\mathrm{band}}/D$]",                   r"$\gamma_{instru}$ [e-/ph]",                    r"$\sigma_m$ [%]",                                  r"FoV [mas]"]           # params labels

@@ -1,0 +1,21 @@
+# PCS IFU: broad, design-independent exploration for comparison with
+# HARMONI- and ANDES-like parameter-sensitivity scans.
+# PCS PSF centres are currently calibrated for 0.5-2.5 um only.
+# The maximum central wavelength is therefore limited to 2.5 um.
+# Wide windows at the boundaries may still lie partly outside this PSF library:
+# treat these configurations as extrapolations, not fully validated predictions.
+instru_type: IFU
+postproc: MM
+R_min: 100
+R_max: 200_000
+l0_min: 0.6
+l0_max: 2.5
+Dl_min: 0.01
+Dl_max: 1.0
+Nl_max: null
+FoV_min: 10
+FoV_max: 2_000
+tr_min: 0.001
+tr_max: 0.5
+σ_m_min: 1.0e-7
+σ_m_max: 1.0e-1
