@@ -41,11 +41,24 @@ from pathlib import Path
 import sys
 import gc
 import getpass
+import shutil
 
 
 # Parameters for multiprocessing
-nproc     = max(cpu_count()-3, 1)
-chunksize = 8
+max_nproc = min(max(cpu_count()-3, 1), 4)  # CPU ceiling, RAM may reduce it further.
+chunksize = 1  # Required for maxtasksperchild to recycle after individual planets.
+
+
+def _profile_planet(task):
+    """Run one normal planet task and report its process's peak resident memory (bytes)."""
+    func, idx = task
+    func(idx)
+    if sys.platform.startswith(("linux", "darwin")):
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(peak * (1024 if sys.platform.startswith("linux") else 1))
+    import psutil
+    return int(psutil.Process().memory_info().rss)  # Conservative fallback on Windows.
 
 
 # %%
@@ -56,6 +69,9 @@ def main():
     # ---------------------------
     PCS_CODE_VERSION = "PCS_FastYield_v2.0"
     dtype            = np.float32
+    # Conservative cap also applies when loading completed products without recomputing.
+    nproc = fyh.ram_aware_nproc(512 * 1024**2, max_workers=max_nproc,
+                                safety_factor=2.0)
 
     # --- Instrument specs (fixed) ---
     instru     = "PCS"     # Instrument's name
@@ -411,7 +427,9 @@ def main():
         if p.exists():
             p.unlink()
 
-    do_new = force_new_calc or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
+    # A crash can leave all output memmaps present but only partly written.
+    completed_path = sim_dir_concept / f"{suffix}_products.complete"
+    do_new = force_new_calc or (not completed_path.exists()) or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
     if instru_type == "IFU":
         do_new = do_new or (not sigma_syst_base_2_path.exists())
 
@@ -439,10 +457,32 @@ def main():
     # Otherwise doing the calculations #
     ####################################
     else:
+        # Full hypercube products + temporary SNR and detection-mask memmaps.
+        base_shape = ((N_PT, N_R, N_l0, N_Dl, N_r_WFE, N_IWA, N_TI)
+                      if instru_type == "IFU" else
+                      (N_PT, N_l0, N_Dl, N_r_WFE, N_IWA, N_TI))
+        n_products = 5 if instru_type == "IFU" else 4
+        n_base = int(np.prod(base_shape, dtype=np.int64))
+        disk_need = n_base * (n_products * np.dtype(dtype).itemsize)
+        if plot_global_results:
+            disk_need += n_base * N_SM * (np.dtype(dtype).itemsize + np.dtype(bool).itemsize)
+        disk_free = shutil.disk_usage(sim_dir_concept).free
+        # Existing crashed/old outputs are overwritten and their allocated blocks can be reused.
+        existing_outputs = [signal_path, sigma_halo_2_path, sigma_bkg_2_path, DIT_path,
+                            sim_dir_concept / f"tmp_SNR_{suffix}.npy",
+                            sim_dir_concept / f"tmp_mask_detections_{suffix}.npy"]
+        if instru_type == "IFU":
+            existing_outputs.append(sigma_syst_base_2_path)
+        reclaimable = sum(getattr(p.stat(), "st_blocks", p.stat().st_size // 512) * 512
+                          for p in existing_outputs if p.exists())
+        if disk_need > (disk_free + reclaimable) * 0.9:
+            raise OSError(f"Insufficient free disk space for PCS memmaps: "
+                          f"need ~{disk_need / 1024**3:.1f} GiB, "
+                          f"free + reusable {(disk_free + reclaimable) / 1024**3:.1f} GiB.")
         if force_new_calc:
             print(f"\nNew FastYield ELT/{instru} calculations (forcing_new_calc=True).\n")
         else:
-            print(f"\nNew FastYield ELT/{instru} calculations (missing files).\n")
+            print(f"\nNew FastYield ELT/{instru} calculations (missing/incomplete files).\n")
 
         #
         # PSF products averaged over (l0, Dl), retaining r_WFE, IWA, WFS magnitude and separation
@@ -774,11 +814,19 @@ def main():
         if instru_type == "IFU":
             warmup_signal_noise_numba(dtype=dtype)
 
-        # Computations
+        # Measure real peak RAM in a single normal planet computation first.
+        # Planet 0 is already written to the memmaps, so process the rest only once.
+        print("\nProfiling peak RAM of one PCS worker...")
+        with ctx_mp.Pool(processes=1, initializer=init_worker, initargs=(_CTX,)) as pool:
+            peak_worker_bytes = pool.apply(_profile_planet, ((func_process, 0),))
+        nproc = fyh.ram_aware_nproc(peak_worker_bytes, max_workers=nproc,
+                                    n_tasks=N_PT - 1, safety_factor=2.0)
         print()
-        with ctx_mp.Pool(processes=nproc, initializer=init_worker, initargs=(_CTX,)) as pool:
+        with ctx_mp.Pool(processes=nproc, initializer=init_worker,
+                         initargs=(_CTX,), maxtasksperchild=8) as pool:
             print(f'{tqdm_desc}:')
-            for _ in tqdm(pool.imap_unordered(func_process, range(N_PT), chunksize=chunksize), total=N_PT):
+            for _ in tqdm(pool.imap_unordered(func_process, range(1, N_PT), chunksize=chunksize),
+                          initial=1, total=N_PT):
                 pass
         signal_planets.flush()
         sigma_halo_2_planets.flush()
@@ -790,6 +838,7 @@ def main():
         for p in [PSF_profile_5D_tmp_path, fraction_core_5D_tmp_path, PSF_profile_max_4D_tmp_path]:
             if p.exists():
                 p.unlink()
+        completed_path.write_text("ok\n", encoding="utf-8")
 
 
 

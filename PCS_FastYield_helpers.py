@@ -29,10 +29,34 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import sys
 import yaml
+import psutil
 
 # Parameters for multiprocessing
 nproc     = max(cpu_count()-3, 1)
 chunksize = 8
+
+
+def ram_aware_nproc(peak_worker_bytes, max_workers, n_tasks=None, safety_factor=2.0):
+    """Conservative concurrency limit from available RAM and a per-worker peak/estimate."""
+    mem = psutil.virtual_memory()
+    reserve = max(1 * 1024**3, int(0.20 * mem.total))  # Leave RAM for OS and other apps.
+    budget = max(0, int(mem.available) - reserve)
+    per_worker = max(512 * 1024**2, int(peak_worker_bytes * safety_factor))
+    if budget < int(peak_worker_bytes * 1.15):
+        raise MemoryError(
+            f"Not enough available RAM for even one worker: "
+            f"available={mem.available / 1024**3:.1f} GiB, "
+            f"worker peak/estimate={peak_worker_bytes / 1024**3:.1f} GiB."
+        )
+    workers = max(1, budget // per_worker)
+    workers = min(workers, max(1, int(max_workers)))
+    if n_tasks is not None:
+        workers = min(workers, max(1, int(n_tasks)))
+    print(f"RAM-aware pool: {workers} worker(s), "
+          f"available={mem.available / 1024**3:.1f} GiB, "
+          f"reserve={reserve / 1024**3:.1f} GiB, "
+          f"worker peak/estimate={peak_worker_bytes / 1024**3:.2f} GiB")
+    return int(workers)
 
 
 
@@ -768,9 +792,17 @@ def get_SNR(instru, instru_type, post_processing, exposure_time, min_DIT, RON0, 
     else:
         ctx_mp = mp.get_context("fork")
 
+    # Each worker materializes several broadcast arrays with the extra sigma_m axis.
+    # Limit this separate pool too, otherwise the initial RAM-aware limit is bypassed.
+    snr_bytes_per_planet = int(np.prod(shape_SNR[1:], dtype=np.int64)) * np.dtype(dtype).itemsize
+    snr_workers = ram_aware_nproc(
+        peak_worker_bytes=max(512 * 1024**2, 24 * snr_bytes_per_planet),
+        max_workers=min(nproc, 4), n_tasks=N_PT, safety_factor=1.5,
+    )
     print()
-    with ctx_mp.Pool(processes=nproc, initializer=init_worker_SNR, initargs=(snr_ctx,)) as pool:
-        for _ in tqdm(pool.imap_unordered(process_SNR, range(N_PT), chunksize=chunksize), total=N_PT, desc=f"Computing ELT/{instru}({instru_type}+{post_processing}) S/N for each planet and parameters set",):
+    with ctx_mp.Pool(processes=snr_workers, initializer=init_worker_SNR,
+                     initargs=(snr_ctx,), maxtasksperchild=8) as pool:
+        for _ in tqdm(pool.imap_unordered(process_SNR, range(N_PT), chunksize=1), total=N_PT, desc=f"Computing ELT/{instru}({instru_type}+{post_processing}) S/N for each planet and parameters set",):
             pass
     SNR_planets.flush()
 
@@ -793,7 +825,7 @@ def process_mask(idx):
     return idx
 
 
-def get_mask_detections(SNR_planets, SNR_thr, sim_dir, suffix, target_chunk_mb=2048, nproc=1, chunksize=8, parallel_min_mb=256):
+def get_mask_detections(SNR_planets, SNR_thr, sim_dir, suffix, target_chunk_mb=128, nproc=1, chunksize=8, parallel_min_mb=256):
     """Build the detection mask on disk, optionally parallelized over planets.
 
     Use the existing vectorized/chunked NumPy path for small volumes, since
@@ -868,7 +900,7 @@ def process_Pdet_bucket(p):
     return p
 
 
-def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=2048, jump_before_tqdm=True, valid_windows_3D=None, nproc=1, parallel_min_mb=64):
+def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=128, jump_before_tqdm=True, valid_windows_3D=None, nproc=1, parallel_min_mb=64):
     """Compute Pdet with an optional FoV-bucket multiprocessing path.
 
     Results are normalized by the entire selected population, including planets
