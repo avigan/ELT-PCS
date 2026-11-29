@@ -1,9 +1,10 @@
 import os
-os.environ["OMP_NUM_THREADS"]      = "1"
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"]      = "1"
-os.environ["NUMEXPR_NUM_THREADS"]  = "1"
-os.environ["NUMBA_NUM_THREADS"]    = "1"
+os.environ["NUMBA_THREADING_LAYER"] = "workqueue"
+os.environ["OMP_NUM_THREADS"]       = "1"
+os.environ["OPENBLAS_NUM_THREADS"]  = "1"
+os.environ["MKL_NUM_THREADS"]       = "1"
+os.environ["NUMEXPR_NUM_THREADS"]   = "1"
+os.environ["NUMBA_NUM_THREADS"]     = "1"
 
 # import FastYield modules
 # import fastyield.config as config
@@ -45,20 +46,11 @@ import shutil
 
 
 # Parameters for multiprocessing
-max_nproc = min(max(cpu_count()-3, 1), 4)  # CPU ceiling, RAM may reduce it further.
-chunksize = 1  # Required for maxtasksperchild to recycle after individual planets.
+max_nproc = min(max((os.process_cpu_count() or cpu_count()) - 1, 1), 16)
+ram_target = 0.90  # Planning ceiling; actual memory pressure controls submission.
+ram_safety = 1.15  # Margin on the initial per-worker peak RSS.
+chunksize  = 1
 
-
-def _profile_planet(task):
-    """Run one normal planet task and report its process's peak resident memory (bytes)."""
-    func, idx = task
-    func(idx)
-    if sys.platform.startswith(("linux", "darwin")):
-        import resource
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        return int(peak * (1024 if sys.platform.startswith("linux") else 1))
-    import psutil
-    return int(psutil.Process().memory_info().rss)  # Conservative fallback on Windows.
 
 
 # %%
@@ -70,8 +62,8 @@ def main():
     PCS_CODE_VERSION = "PCS_FastYield_v2.0"
     dtype            = np.float32
     # Conservative cap also applies when loading completed products without recomputing.
-    nproc = fyh.ram_aware_nproc(512 * 1024**2, max_workers=max_nproc,
-                                safety_factor=2.0)
+    nproc = fyh.ram_aware_nproc(512 * 1024**2, max_workers=min(max_nproc, 8),
+                                 safety_factor=1.5, target_ram_fraction=0.75, verbose=False)
 
     # --- Instrument specs (fixed) ---
     instru     = "PCS"     # Instrument's name
@@ -150,11 +142,11 @@ def main():
 
     # Nominal PCS configuration. For sensitivity studies, vary within the FITS ranges.
     # r_WFE_min, r_WFE_max = r_WFE_ref, r_WFE_ref
-    IWA_min, IWA_max     = IWA_ref, IWA_ref
+    # IWA_min, IWA_max     = IWA_ref, IWA_ref
 
     # Exploratory (extrapolated) ranges:
     r_WFE_min, r_WFE_max = 0.5, 2.0
-    # IWA_min, IWA_max     = 1.0, 5.0
+    IWA_min, IWA_max     = 1.0, 5.0
 
     # --- Plots configuration ---
     plot_global_results = True
@@ -213,7 +205,7 @@ def main():
     # --- IFU parameters space to explore ---
     if instru_type == "IFU":
         # Size of the parameters space to explore (N**Ndim)
-        N                = 10             # [dims]
+        N                = 8             # [dims]
         # Spectral resolution (for each R, it is assumed to be constant along the whole wavelength range)
         R_min            = instrument_concept['R_min']        # [dimensionless]
         R_max            = instrument_concept['R_max']        # [dimensionless]
@@ -550,8 +542,8 @@ def main():
         eps_pos = np.finfo(dtype).tiny
         # Log interpolation of positive stellar halo density; logit interpolation
         # of the two bounded flux fractions, retaining the original FITS convention.
-        eps01   = 1e-12
-        safe01  = lambda x: np.clip(x, eps01, 1.0 - eps01)
+        eps01       = 1e-12
+        safe01      = lambda x: np.clip(x, eps01, 1.0 - eps01)
         interp_psf  = RegularGridInterpolator(axes_psf, np.log(np.clip(PSF_profile_density0_5D, eps_pos, None)), bounds_error=True)
         interp_core = RegularGridInterpolator(axes_psf, logit(safe01(fraction_core0_5D)), bounds_error=True)
         interp_rt   = RegularGridInterpolator(axes_psf, logit(safe01(radial_transmission0_5D)), bounds_error=True) if coronagraph is not None else None
@@ -562,9 +554,9 @@ def main():
         if np.any((wave_nodes < wave0[0]) | (wave_nodes > wave0[-1])):
             print("WARNING: some PCS spectral windows extend outside the PSF wavelength coverage; edge PSF values are held constant.")
         # Reuse the non-chromatic Cartesian grid at all quadrature nodes.
-        ww, ii, mm, ss = np.meshgrid(r_WFE, IWA, mag_star, separation, indexing="ij")
-        grid_shape = ww.shape
-        rest_pts   = np.column_stack((ww.ravel(), ii.ravel(), mm.ravel(), ss.ravel()))
+        ww, ii, mm, ss = np.meshgrid(r_WFE, np.clip(IWA, IWA0[0], IWA0[-1]), mag_star, separation, indexing="ij")
+        grid_shape     = ww.shape
+        rest_pts       = np.column_stack((ww.ravel(), ii.ravel(), mm.ravel(), ss.ravel()))
         for j in tqdm(range(N_l0), desc="Band-averaging PCS PSF products"):
             for k in range(N_Dl):
                 profile_avg = np.zeros(grid_shape, dtype=np.float64)
@@ -783,6 +775,8 @@ def main():
         # Parallelized calculations for each planet
         #
 
+        completed_path.unlink(missing_ok=True)
+
         # Creating files with size logging
         file_specs = [("signal",       signal_path,       shape_SNR, dtype),
                       ("sigma_halo_2", sigma_halo_2_path, shape_SNR, dtype),
@@ -814,20 +808,14 @@ def main():
         if instru_type == "IFU":
             warmup_signal_noise_numba(dtype=dtype)
 
-        # Measure real peak RAM in a single normal planet computation first.
-        # Planet 0 is already written to the memmaps, so process the rest only once.
-        print("\nProfiling peak RAM of one PCS worker...")
-        with ctx_mp.Pool(processes=1, initializer=init_worker, initargs=(_CTX,)) as pool:
-            peak_worker_bytes = pool.apply(_profile_planet, ((func_process, 0),))
-        nproc = fyh.ram_aware_nproc(peak_worker_bytes, max_workers=nproc,
-                                    n_tasks=N_PT - 1, safety_factor=2.0)
-        print()
-        with ctx_mp.Pool(processes=nproc, initializer=init_worker,
-                         initargs=(_CTX,), maxtasksperchild=8) as pool:
-            print(f'{tqdm_desc}:')
-            for _ in tqdm(pool.imap_unordered(func_process, range(1, N_PT), chunksize=chunksize),
-                          initial=1, total=N_PT):
-                pass
+        # One progress bar, including the initial memory measurements.
+        # On Linux, share the read-only context via fork and adapt the number
+        # of in-flight planets instead of creating separate benchmark pools.
+        print(f"\n{tqdm_desc}:")
+        fyh.run_planet_pool(ctx_mp=ctx_mp, init_worker=init_worker, ctx=_CTX,
+                            func_process=func_process, n_tasks=N_PT, desc=f"ELT/{instru}",
+                            max_workers=max_nproc, target_ram_fraction=ram_target,
+                            safety_factor=ram_safety)
         signal_planets.flush()
         sigma_halo_2_planets.flush()
         sigma_bkg_2_planets.flush()
