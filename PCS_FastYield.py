@@ -48,6 +48,7 @@ nproc     = max((getattr(os, "process_cpu_count", cpu_count)() or 1)-1, 1) # CPU
 chunksize = 8
 
 
+
 # %%
 def main():
 
@@ -412,7 +413,7 @@ def main():
             p.unlink()
 
     complete_path = sim_dir_concept / f"{suffix}_complete.flag"
-    do_new = force_new_calc or (not complete_path.exists()) or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
+    do_new        = force_new_calc or (not complete_path.exists()) or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
     if instru_type == "IFU":
         do_new = do_new or (not sigma_syst_base_2_path.exists())
 

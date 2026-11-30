@@ -43,31 +43,62 @@ chunksize = 8
 _GiB = 1024**3
 _MiB = 1024**2
 _RAM_TASK = None
+_RAM_BASE_RSS = 0
+_RAM_BASE_USS = None
+_RAM_MEASURE_PRIVATE = False
 
 
-def _init_ram_worker(initializer, ctx, func):
-    global _RAM_TASK
+def _private_ram(process):
+    """Return USS (private resident memory), or None if unavailable."""
+    try:
+        footprint = getattr(process, "memory_footprint", None)
+        info = footprint() if footprint is not None else process.memory_full_info()
+        return getattr(info, "uss", None)
+    except (psutil.Error, OSError, NotImplementedError):
+        return None
+
+
+def _init_ram_worker(initializer, ctx, func, measure_private):
+    global _RAM_TASK, _RAM_BASE_RSS, _RAM_BASE_USS, _RAM_MEASURE_PRIVATE
+    _RAM_MEASURE_PRIVATE = measure_private
+    if measure_private:
+        process = psutil.Process()
+        _RAM_BASE_RSS = process.memory_info().rss
+        _RAM_BASE_USS = _private_ram(process)
     initializer(ctx)
     _RAM_TASK = func
 
 
 def _run_ram_task(idx):
     result = _RAM_TASK(idx)
-    # High-water RSS includes temporary allocations, even if already freed.
+    # High-water RSS captures transient allocations, even after they are freed.
     if sys.platform.startswith("win"):
         info = psutil.Process().memory_info()
-        peak = getattr(info, "peak_wset", info.rss)
+        peak = getattr(info, "peak_rss", getattr(info, "peak_wset", info.rss))
     else:
         import resource
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         if sys.platform != "darwin":
             peak *= 1024  # Linux reports KiB; macOS reports bytes.
-    return result, int(peak)
+    # With fork, charge only growth above inherited RSS, plus the initial USS.
+    # Also measure current USS to account for copy-on-write without RSS growth.
+    if _RAM_MEASURE_PRIVATE and _RAM_BASE_USS is not None:
+        growth = _RAM_BASE_USS + max(0, int(peak) - _RAM_BASE_RSS)
+        process = psutil.Process()
+        private = _private_ram(process)
+        # Combine retained private pages with RSS growth already released.
+        # This also covers copy-on-write memory retained after the task.
+        if private is not None:
+            private += max(0, int(peak) - process.memory_info().rss)
+        cost = max(growth, private or 0)
+    else:
+        cost = int(peak)  # conservative fallback (also for spawn)
+    return result, int(peak), int(cost)
 
 
 def _ram_reserve():
-    """Keep physical RAM available for the OS, other apps and allocation spikes."""
-    return max(2 * _GiB, int(0.15 * psutil.virtual_memory().total))
+    """Keep at least 2 GiB or 10% of physical RAM (whichever is larger)."""
+    return max(2 * _GiB, int(0.10 * psutil.virtual_memory().total))
 
 
 def _wait_for_ram(reserve):
@@ -88,7 +119,9 @@ def run_ram_aware(func, initializer, ctx, indices, max_workers, desc,
     interrupted by the watchdog can be repeated: all PCS tasks write their own
     independent output slice or return a result. No simultaneous retries.
     worker_bytes, when provided, is an estimated *budget* per worker for small
-    I/O-bound stages; otherwise measure the full peak RSS of real tasks.
+    I/O-bound stages; otherwise estimate incremental RAM from real tasks.
+    On Linux/fork, combine sampled USS and peak RSS growth; on spawn or
+    when USS is unavailable, fall back to the full peak RSS.
     """
     indices = list(indices)
     if worker_bytes is not None and worker_bytes <= 0:
@@ -103,16 +136,18 @@ def run_ram_aware(func, initializer, ctx, indices, max_workers, desc,
     reserve = _ram_reserve()
     mp_ctx = mp.get_context("spawn" if sys.platform.startswith(("win", "darwin")) else "fork")
     peak = 0
+    peak_cost = 0
 
-    def run_phase(tasks, workers, progress):
-        nonlocal peak
+    def run_phase(tasks, workers, progress, calibrating=False):
+        nonlocal peak, peak_cost
+        measure_private = calibrating and mp_ctx.get_start_method() == "fork"
         task_iter = iter(tasks)
         pending = {}
         previous_children = {child.pid for child in mp.active_children()}
         phase_children = []
         executor = ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx,
                                        initializer=_init_ram_worker,
-                                       initargs=(initializer, ctx, func))
+                                       initargs=(initializer, ctx, func, measure_private))
         stopped = False
         failed = False
 
@@ -126,18 +161,39 @@ def run_ram_aware(func, initializer, ctx, indices, max_workers, desc,
                 submit_one()
             # Track the children of this phase so terminated writers cannot overlap retries.
             phase_children = [child for child in mp.active_children() if child.pid not in previous_children]
+            last_sample = 0.0
+            last_display = 0.0
             while pending:
                 done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
                 for future in done:
                     idx = pending.pop(future)
-                    result, rss = future.result()  # raises on worker failure (including OOM)
-                    peak = max(peak, rss)
+                    result, rss, cost = future.result()  # raises on worker failure (including OOM)
+                    if calibrating:
+                        peak = max(peak, rss)
+                        peak_cost = max(peak_cost, cost)
                     if on_result is not None:
                         on_result(result)
                     remaining.remove(idx)
                     progress.update(1)
+                # Sample private memory only during calibration, not for every
+                # planet in the parallel phase (smaps may be expensive).
+                now = time.monotonic()
+                if measure_private and now - last_sample >= 0.25:
+                    for child in phase_children:
+                        try:
+                            private = _private_ram(psutil.Process(child.pid))
+                            peak_cost = max(peak_cost, private or 0)
+                        except psutil.Error:
+                            pass
+                    last_sample = now
                 # Check even while all workers are busy or no result is ready.
-                if psutil.virtual_memory().available < reserve:
+                available = psutil.virtual_memory().available
+                if now - last_display >= 1.0:
+                    status = "calibration" if calibrating else f"{workers}/{max_workers} workers"
+                    budget = "" if calibrating else f", budget {worker_bytes/_GiB:.2f} GiB/w"
+                    progress.set_postfix_str(f"{status}, free {available/_GiB:.1f} GiB{budget}", refresh=False)
+                    last_display = now
+                if available < reserve:
                     stopped = True
                     break
                 for _ in done:
@@ -163,26 +219,24 @@ def run_ram_aware(func, initializer, ctx, indices, max_workers, desc,
         return not stopped
 
     _wait_for_ram(reserve)
-    with tqdm(total=len(indices), desc=desc) as progress:
+    print(f"{desc}:")
+    with tqdm(total=len(indices), file=sys.stdout, mininterval=0.5) as progress:
         if worker_bytes is None:
             probes = list(dict.fromkeys(probe_indices if probe_indices is not None else indices[:1]))
             probes = [idx for idx in probes if idx in remaining] or indices[:1]
-            progress.write(f"RAM calibration: {len(probes)} real task(s), 1 worker")
-            if not run_phase(probes, 1, progress) and any(i in remaining for i in probes):
+            progress.set_postfix_str("calibration, 1 worker", refresh=False)
+            if not run_phase(probes, 1, progress, calibrating=True) and any(i in remaining for i in probes):
                 raise MemoryError("RAM reserve reached during single-worker calibration.")
-            # Full RSS is conservative under fork (shared pages can be counted twice).
-            # Safety factor also covers different spectra and unmeasured future peaks.
-            worker_bytes = max(256 * _MiB, int(1.5 * peak))
+            # Safety factor covers different spectra and unsampled future peaks.
+            worker_bytes = max(512 * _MiB, int(1.5 * peak_cost))
         if not remaining:
             return
         available = _wait_for_ram(reserve)
         workers = min(max_workers, len(remaining), int((available - reserve) // worker_bytes))
         if workers < 1:
             raise MemoryError(f"RAM budget insufficient for one worker ({worker_bytes/_GiB:.2f} GiB estimated).")
-        peak_info = f"measured peak RSS={peak/_GiB:.2f} GiB" if peak else "estimated I/O budget"
-        progress.write(f"RAM-aware pool: {workers}/{max_workers} worker(s), "
-                       f"available={available/_GiB:.2f} GiB, reserve={reserve/_GiB:.2f} GiB, "
-                       f"budget/worker={worker_bytes/_GiB:.2f} GiB, {peak_info}")
+        progress.set_postfix_str(f"{workers}/{max_workers} workers, free {available/_GiB:.1f} GiB, "
+                                 f"budget {worker_bytes/_GiB:.2f} GiB/w", refresh=False)
         while remaining:
             tasks = [idx for idx in indices if idx in remaining]
             if run_phase(tasks, min(workers, len(tasks)), progress):
@@ -197,7 +251,11 @@ def run_ram_aware(func, initializer, ctx, indices, max_workers, desc,
             if budget_workers < 1:
                 raise MemoryError("RAM budget insufficient to restart even one worker.")
             workers = min(workers, budget_workers)
-            progress.write(f"RAM pressure: restarting with {workers} worker(s); completed tasks preserved.")
+            progress.set_postfix_str(f"RAM pressure: restarting with {workers}/{max_workers} workers", refresh=False)
+    if peak:
+        print(f"RAM calibration: peak RSS={peak/_GiB:.2f} GiB, "
+              f"estimated incremental peak={peak_cost/_GiB:.2f} GiB, "
+              f"budget/worker={worker_bytes/_GiB:.2f} GiB.")
 
 
 # -------------------------------------------------------------
