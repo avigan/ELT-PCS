@@ -1,10 +1,9 @@
 import os
-os.environ["NUMBA_THREADING_LAYER"] = "workqueue"
-os.environ["OMP_NUM_THREADS"]       = "1"
-os.environ["OPENBLAS_NUM_THREADS"]  = "1"
-os.environ["MKL_NUM_THREADS"]       = "1"
-os.environ["NUMEXPR_NUM_THREADS"]   = "1"
-os.environ["NUMBA_NUM_THREADS"]     = "1"
+os.environ["OMP_NUM_THREADS"]      = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"]      = "1"
+os.environ["NUMEXPR_NUM_THREADS"]  = "1"
+os.environ["NUMBA_NUM_THREADS"]    = "1"
 
 # import FastYield modules
 # import fastyield.config as config
@@ -42,15 +41,11 @@ from pathlib import Path
 import sys
 import gc
 import getpass
-import shutil
 
 
 # Parameters for multiprocessing
-max_nproc = min(max((os.process_cpu_count() or cpu_count()) - 1, 1), 16)
-ram_target = 0.90  # Planning ceiling; actual memory pressure controls submission.
-ram_safety = 1.15  # Margin on the initial per-worker peak RSS.
-chunksize  = 1
-
+nproc     = max(cpu_count()-1, 1)
+chunksize = 8
 
 
 # %%
@@ -61,9 +56,6 @@ def main():
     # ---------------------------
     PCS_CODE_VERSION = "PCS_FastYield_v2.0"
     dtype            = np.float32
-    # Conservative cap also applies when loading completed products without recomputing.
-    nproc = fyh.ram_aware_nproc(512 * 1024**2, max_workers=min(max_nproc, 8),
-                                 safety_factor=1.5, target_ram_fraction=0.75, verbose=False)
 
     # --- Instrument specs (fixed) ---
     instru     = "PCS"     # Instrument's name
@@ -419,9 +411,7 @@ def main():
         if p.exists():
             p.unlink()
 
-    # A crash can leave all output memmaps present but only partly written.
-    completed_path = sim_dir_concept / f"{suffix}_products.complete"
-    do_new = force_new_calc or (not completed_path.exists()) or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
+    do_new = force_new_calc or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
     if instru_type == "IFU":
         do_new = do_new or (not sigma_syst_base_2_path.exists())
 
@@ -449,32 +439,10 @@ def main():
     # Otherwise doing the calculations #
     ####################################
     else:
-        # Full hypercube products + temporary SNR and detection-mask memmaps.
-        base_shape = ((N_PT, N_R, N_l0, N_Dl, N_r_WFE, N_IWA, N_TI)
-                      if instru_type == "IFU" else
-                      (N_PT, N_l0, N_Dl, N_r_WFE, N_IWA, N_TI))
-        n_products = 5 if instru_type == "IFU" else 4
-        n_base = int(np.prod(base_shape, dtype=np.int64))
-        disk_need = n_base * (n_products * np.dtype(dtype).itemsize)
-        if plot_global_results:
-            disk_need += n_base * N_SM * (np.dtype(dtype).itemsize + np.dtype(bool).itemsize)
-        disk_free = shutil.disk_usage(sim_dir_concept).free
-        # Existing crashed/old outputs are overwritten and their allocated blocks can be reused.
-        existing_outputs = [signal_path, sigma_halo_2_path, sigma_bkg_2_path, DIT_path,
-                            sim_dir_concept / f"tmp_SNR_{suffix}.npy",
-                            sim_dir_concept / f"tmp_mask_detections_{suffix}.npy"]
-        if instru_type == "IFU":
-            existing_outputs.append(sigma_syst_base_2_path)
-        reclaimable = sum(getattr(p.stat(), "st_blocks", p.stat().st_size // 512) * 512
-                          for p in existing_outputs if p.exists())
-        if disk_need > (disk_free + reclaimable) * 0.9:
-            raise OSError(f"Insufficient free disk space for PCS memmaps: "
-                          f"need ~{disk_need / 1024**3:.1f} GiB, "
-                          f"free + reusable {(disk_free + reclaimable) / 1024**3:.1f} GiB.")
         if force_new_calc:
             print(f"\nNew FastYield ELT/{instru} calculations (forcing_new_calc=True).\n")
         else:
-            print(f"\nNew FastYield ELT/{instru} calculations (missing/incomplete files).\n")
+            print(f"\nNew FastYield ELT/{instru} calculations (missing files).\n")
 
         #
         # PSF products averaged over (l0, Dl), retaining r_WFE, IWA, WFS magnitude and separation
@@ -775,8 +743,6 @@ def main():
         # Parallelized calculations for each planet
         #
 
-        completed_path.unlink(missing_ok=True)
-
         # Creating files with size logging
         file_specs = [("signal",       signal_path,       shape_SNR, dtype),
                       ("sigma_halo_2", sigma_halo_2_path, shape_SNR, dtype),
@@ -808,14 +774,12 @@ def main():
         if instru_type == "IFU":
             warmup_signal_noise_numba(dtype=dtype)
 
-        # One progress bar, including the initial memory measurements.
-        # On Linux, share the read-only context via fork and adapt the number
-        # of in-flight planets instead of creating separate benchmark pools.
-        print(f"\n{tqdm_desc}:")
-        fyh.run_planet_pool(ctx_mp=ctx_mp, init_worker=init_worker, ctx=_CTX,
-                            func_process=func_process, n_tasks=N_PT, desc=f"ELT/{instru}",
-                            max_workers=max_nproc, target_ram_fraction=ram_target,
-                            safety_factor=ram_safety)
+        # Computations
+        print()
+        with ctx_mp.Pool(processes=nproc, initializer=init_worker, initargs=(_CTX,)) as pool:
+            print(f'{tqdm_desc}:')
+            for _ in tqdm(pool.imap_unordered(func_process, range(N_PT), chunksize=chunksize), total=N_PT):
+                pass
         signal_planets.flush()
         sigma_halo_2_planets.flush()
         sigma_bkg_2_planets.flush()
@@ -826,7 +790,6 @@ def main():
         for p in [PSF_profile_5D_tmp_path, fraction_core_5D_tmp_path, PSF_profile_max_4D_tmp_path]:
             if p.exists():
                 p.unlink()
-        completed_path.write_text("ok\n", encoding="utf-8")
 
 
 

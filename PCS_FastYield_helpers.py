@@ -1,5 +1,4 @@
 import os
-os.environ["NUMBA_THREADING_LAYER"] = "workqueue"
 os.environ["OMP_NUM_THREADS"]      = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"]      = "1"
@@ -30,183 +29,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import sys
 import yaml
-import psutil
-import time
-from collections import deque
 
 # Parameters for multiprocessing
 nproc     = max(cpu_count()-3, 1)
 chunksize = 8
 
-
-def ram_aware_nproc(peak_worker_bytes, max_workers, n_tasks=None, safety_factor=2.0,
-                    target_ram_fraction=0.75, verbose=True):
-    """CPU/RAM worker cap based on available RAM and a measured per-worker peak RSS.
-
-    target_ram_fraction is a planning ceiling, not a RAM utilization target.
-    The default stays conservative for the later SNR and other worker pools.
-    """
-    if not 0.50 <= target_ram_fraction <= 0.90:
-        raise ValueError("target_ram_fraction must be between 0.50 and 0.90")
-    mem = psutil.virtual_memory()
-    reserve = max(2 * 1024**3, int((1.0 - target_ram_fraction) * mem.total))
-    budget = max(0, int(mem.available) - reserve)
-    per_worker = max(512 * 1024**2, int(peak_worker_bytes * safety_factor))
-    if budget < int(peak_worker_bytes * 1.15):
-        raise MemoryError(
-            f"Not enough available RAM for even one worker: "
-            f"available={mem.available / 1024**3:.1f} GiB, "
-            f"worker peak/estimate={peak_worker_bytes / 1024**3:.1f} GiB."
-        )
-    workers = max(1, budget // per_worker)
-    workers = min(workers, max(1, int(max_workers)))
-    if n_tasks is not None:
-        workers = min(workers, max(1, int(n_tasks)))
-    if verbose:
-        print(f"RAM-aware pool: {workers} worker(s), "
-              f"available={mem.available / 1024**3:.1f} GiB, "
-              f"reserve={reserve / 1024**3:.1f} GiB, "
-              f"worker peak/estimate={peak_worker_bytes / 1024**3:.2f} GiB")
-    return int(workers)
-
-
-
-def _profile_planet(task):
-    """Execute a real planet and return its worker's peak RSS in bytes."""
-    func, idx = task
-    func(idx)
-    if sys.platform.startswith(("linux", "darwin")):
-        import resource
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        return int(peak * (1024 if sys.platform.startswith("linux") else 1))
-    info = psutil.Process().memory_info()
-    return int(getattr(info, "peak_wset", info.rss))
-
-
-def run_planet_pool(ctx_mp, init_worker, ctx, func_process, n_tasks, desc,
-                    max_workers, target_ram_fraction=0.90, safety_factor=1.15):
-    """Bound the number of submitted tasks, increasing concurrency with live RAM.
-
-    The initial RSS estimate is deliberately conservative. Linux fork workers
-    share read-only context pages, so subsequent increases are guided by actual
-    system available memory, not by summing their RSS. Spawn uses the static
-    conservative cap because each worker receives a separate context copy.
-    Each task writes to its own output row; no pilot work is discarded.
-    """
-    if n_tasks <= 0:
-        return
-    if not 0.50 <= target_ram_fraction <= 0.90 or safety_factor < 1:
-        raise ValueError("Invalid RAM planning parameters")
-    GiB = 1024**3
-    memory = psutil.virtual_memory()
-    reserve = max(2 * GiB, int((1 - target_ram_fraction) * memory.total))
-    hard_floor = max(GiB, reserve // 2)
-    cpu_cap = max(1, min(int(max_workers), n_tasks))
-    profile_ids = sorted({0, n_tasks // 2, n_tasks - 1})
-    pending = deque(i for i in range(n_tasks) if i not in profile_ids)
-    psutil.cpu_percent(interval=None)
-    with tqdm(total=n_tasks, desc=desc, dynamic_ncols=True) as progress:
-        # Profile with a single worker (same progress bar as production).
-        peak = 0
-        progress.set_postfix_str("RAM profile: 1 worker", refresh=False)
-        with ctx_mp.Pool(processes=1, initializer=init_worker, initargs=(ctx,)) as pool:
-            for idx in profile_ids:
-                result = pool.apply_async(_profile_planet, ((func_process, idx),))
-                while not result.ready():
-                    if psutil.virtual_memory().available < hard_floor:
-                        raise MemoryError("PCS: critically low RAM during worker profiling")
-                    time.sleep(0.25)
-                peak = max(peak, result.get())
-                progress.update(1)
-        if not pending:
-            return
-        per_worker = max(512 * 1024**2, int(peak * safety_factor))
-        budget = psutil.virtual_memory().available - reserve
-        if budget < per_worker:
-            raise MemoryError("PCS: insufficient available RAM for one profiled worker")
-        initial = min(cpu_cap, len(pending), max(1, budget // per_worker))
-        adaptive = ctx_mp.get_start_method() == "fork"
-        # Idle forked workers share the parent context. Only 'limit' tasks can
-        # run simultaneously. Avoid pre-spawning extra context copies on spawn.
-        pool_size = min(cpu_cap if adaptive else initial, len(pending))
-        limit = min(initial, pool_size)
-        active = []
-        progress.set_postfix_str(f"workers {limit}/{pool_size}, RSS peak {peak / GiB:.2f} GiB", refresh=False)
-        last_change = last_report = time.monotonic()
-        done_at_change = progress.n
-        rate_history = deque([(last_report, progress.n)])
-        min_available = psutil.virtual_memory().available
-        swap_out = psutil.swap_memory().sout
-        critical_checks = 0
-        blocked_since = None
-        # Recycling also releases allocator caches and private file mappings.
-        with ctx_mp.Pool(processes=pool_size, initializer=init_worker,
-                         initargs=(ctx,), maxtasksperchild=64) as pool:
-            while pending or active:
-                completed = [job for job in active if job.ready()]
-                for job in completed:
-                    job.get()  # Propagate errors; only completed tasks are counted.
-                    active.remove(job)
-                if completed:
-                    progress.update(len(completed))
-                now = time.monotonic()
-                memory = psutil.virtual_memory()
-                available = memory.available
-                min_available = min(min_available, available)
-                current_swap = psutil.swap_memory().sout
-                swapping = current_swap > swap_out + 64 * 1024**2
-                if swapping:
-                    swap_out = current_swap
-                # Emergency guard: polling is not an OOM guarantee, but stop
-                # the pool if memory remains critically low for two samples.
-                critical_checks = critical_checks + 1 if available < hard_floor else 0
-                if critical_checks >= 2:
-                    raise MemoryError("PCS: critically low available RAM; stopping pool")
-                # Reduce concurrency without killing tasks already in progress.
-                if ((available < reserve + per_worker // 2 or swapping) and limit > 1
-                        and (now - last_change >= 3 or swapping)):
-                    limit -= 1
-                    last_change, done_at_change = now, progress.n
-                    min_available = available
-                # Increase one slot at a time only after a stable observation
-                # window; require headroom for two full profiled RSS peaks.
-                elif (adaptive and limit < pool_size and len(pending) > limit
-                      and progress.n - done_at_change >= max(8, 2 * limit)
-                      and now - last_change >= 10
-                      and min_available >= reserve + 2 * per_worker):
-                    limit += 1
-                    last_change, done_at_change = now, progress.n
-                    min_available = available
-                # Reset the observation window periodically so an old temporary
-                # RAM spike does not prohibit growth for the entire run.
-                elif now - last_change >= 30 and progress.n - done_at_change >= max(8, 2 * limit):
-                    last_change, done_at_change = now, progress.n
-                    min_available = available
-                # No unbounded imap queue: pause replenishment under pressure.
-                if available >= reserve and not swapping:
-                    blocked_since = None
-                    while pending and len(active) < limit:
-                        active.append(pool.apply_async(func_process, (pending.popleft(),)))
-                elif not active and pending:
-                    if blocked_since is None:
-                        blocked_since = now
-                    elif now - blocked_since >= 15:
-                        raise MemoryError("PCS: RAM did not recover after draining in-flight tasks")
-                if now - last_report >= 2:
-                    rate_history.append((now, progress.n))
-                    while len(rate_history) > 2 and now - rate_history[1][0] >= 30:
-                        rate_history.popleft()
-                    t0, n0 = rate_history[0]
-                    rate = (progress.n - n0) / max(now - t0, 1e-9)
-                    progress.set_postfix_str(
-                        f"workers {len(active)}/{pool_size} (limit {limit}), RAM {memory.percent:.0f}%, "
-                        f"CPU {psutil.cpu_percent(interval=None):.0f}%, "
-                        f"{rate:.2f} pl/s, avail {available / GiB:.1f} GiB", refresh=False)
-                    last_report = now
-                if pending or active:
-                    time.sleep(0.15)
-            pool.close()
-            pool.join()
 
 
 # -------------------------------------------------------------
@@ -398,7 +225,6 @@ def process_IFU(idx):
 
     # --- Computing the planet and star models for this planet row in [J/s/m²/µm] ---
     planet_spectrum, _, _, star_spectrum = get_thermal_reflected_spectrum(planet=planet, thermal_model=thermal_model, reflected_model=reflected_model, instru=None, wave_model=wave_model, wave_K=wave_K, counts_vega_K=counts_vega_K, show=False, in_planet_mag=True, interpolated_spectrum=True, apply_kinematics=True)
-    del _  # The unused component can retain a full high-resolution spectrum.
     # Interpolating on wave_instru (constant sampling resolution wavelength axis)
     star_spectrum   = star_spectrum.interpolate_wavelength(wave_instru,   renorm=False) # [J/s/m2/µm]
     planet_spectrum = planet_spectrum.interpolate_wavelength(wave_instru, renorm=False) # [J/s/m2/µm]
@@ -720,7 +546,6 @@ def process_IM(idx):
 
     # --- Computing the planet and star models for this planet row in [J/s/m²/µm] ---
     planet_spectrum, _, _, star_spectrum = get_thermal_reflected_spectrum(planet=planet, thermal_model=thermal_model, reflected_model=reflected_model, instru=None, wave_model=wave_instru, wave_K=wave_K, counts_vega_K=counts_vega_K, show=False, in_planet_mag=True, interpolated_spectrum=True, apply_kinematics=False)
-    del _  # The unused component can retain a full high-resolution spectrum.
 
 
     # PCS MAGxxx is a single WFS-band magnitude for the star, independent of wavelength.
@@ -943,17 +768,9 @@ def get_SNR(instru, instru_type, post_processing, exposure_time, min_DIT, RON0, 
     else:
         ctx_mp = mp.get_context("fork")
 
-    # Each worker materializes several broadcast arrays with the extra sigma_m axis.
-    # Limit this separate pool too, otherwise the initial RAM-aware limit is bypassed.
-    snr_bytes_per_planet = int(np.prod(shape_SNR[1:], dtype=np.int64)) * np.dtype(dtype).itemsize
-    snr_workers = ram_aware_nproc(
-        peak_worker_bytes=max(512 * 1024**2, 24 * snr_bytes_per_planet),
-        max_workers=min(nproc, 8), n_tasks=N_PT, safety_factor=1.5,
-    )
     print()
-    with ctx_mp.Pool(processes=snr_workers, initializer=init_worker_SNR,
-                     initargs=(snr_ctx,), maxtasksperchild=32) as pool:
-        for _ in tqdm(pool.imap_unordered(process_SNR, range(N_PT), chunksize=1), total=N_PT, desc=f"Computing ELT/{instru}({instru_type}+{post_processing}) S/N for each planet and parameters set",):
+    with ctx_mp.Pool(processes=nproc, initializer=init_worker_SNR, initargs=(snr_ctx,)) as pool:
+        for _ in tqdm(pool.imap_unordered(process_SNR, range(N_PT), chunksize=chunksize), total=N_PT, desc=f"Computing ELT/{instru}({instru_type}+{post_processing}) S/N for each planet and parameters set",):
             pass
     SNR_planets.flush()
 
@@ -976,7 +793,7 @@ def process_mask(idx):
     return idx
 
 
-def get_mask_detections(SNR_planets, SNR_thr, sim_dir, suffix, target_chunk_mb=128, nproc=1, chunksize=8, parallel_min_mb=256):
+def get_mask_detections(SNR_planets, SNR_thr, sim_dir, suffix, target_chunk_mb=2048, nproc=1, chunksize=8, parallel_min_mb=256):
     """Build the detection mask on disk, optionally parallelized over planets.
 
     Use the existing vectorized/chunked NumPy path for small volumes, since
@@ -1051,7 +868,7 @@ def process_Pdet_bucket(p):
     return p
 
 
-def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=128, jump_before_tqdm=True, valid_windows_3D=None, nproc=1, parallel_min_mb=64):
+def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=2048, jump_before_tqdm=True, valid_windows_3D=None, nproc=1, parallel_min_mb=64):
     """Compute Pdet with an optional FoV-bucket multiprocessing path.
 
     Results are normalized by the entire selected population, including planets
