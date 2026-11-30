@@ -526,7 +526,7 @@ def main():
         if np.any((wave_nodes < wave0[0]) | (wave_nodes > wave0[-1])):
             print("WARNING: some PCS spectral windows extend outside the PSF wavelength coverage; edge PSF values are held constant.")
         # Reuse the non-chromatic Cartesian grid at all quadrature nodes.
-        ww, ii, mm, ss = np.meshgrid(r_WFE, np.clip(IWA, IWA0[0], IWA0[-1]), mag_star, separation, indexing="ij")
+        ww, ii, mm, ss = np.meshgrid(np.clip(r_WFE, float(r_WFE0[0]), float(r_WFE0[-1])), np.clip(IWA, float(IWA0[0]), float(IWA0[-1])), mag_star0, separation0, indexing="ij")
         grid_shape     = ww.shape
         rest_pts       = np.column_stack((ww.ravel(), ii.ravel(), mm.ravel(), ss.ravel()))
         for j in tqdm(range(N_l0), desc="Band-averaging PCS PSF products"):
