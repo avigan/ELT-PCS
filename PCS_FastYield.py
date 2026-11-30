@@ -109,7 +109,7 @@ def main():
     apodizer           = "NO_SP"                               # Shaped pupil mask (NO_SP => no mask)
     strehl             = "Q2"                                  # Sky atmospheric condition (1st quartile, 2nd, etc.)
     band_WFS           = "z"                                   # Photometric band of the stellar magnitude axis (WFS) in the PCS PSF simulations
-    SNR_thr            = 5                                     # Detection threshold
+    SNR_thr            = 3                                     # Detection threshold
     exposure_time      = 10*60                                 # Total exposure time per planet [mn]
     force_new_calc     = False                                 # Forcing new simulations calculations
     thermal_model      = "None"                                # Model for the thermal spectrum of the planet ("auto", "None", "BT-Settl", "Exo-REM", "SONORA", "PICASO", "Saumon", etc.)
@@ -144,6 +144,7 @@ def main():
     # --- Plots configuration ---
     plot_global_results = True
     plot_populations    = False
+    WFE_ref_nm          = 50.0                # [nm RMS] Nominal reference WFE; None for relative WFE
 
     # Definition of the standard photometric bands
     # band | l0   | dl
@@ -810,14 +811,14 @@ def main():
 
     # Define parameters and their names
     if instru_type == "IFU":
-        params         = [R,                           l0,                                                Dl,                                           r_WFE,                                 IWA,                                                       trans_instru,                                    100*sigma_m,                                        FoV]                    # params axis
-        params_ranges  = [R_plot,                      l0_plot,                                           Dl_plot,                                      r_WFE_plot,                            IWA_plot,                                                  trans_instru_plot,                               sigma_m_plot,                                       FoV_plot]               # Plot parameter selections (scalar, range or None)
-        params_priors  = ["log-uniform",               "uniform",                                         "log-uniform",                                "uniform",                             "log-uniform",                                             "log-uniform",                                   "log-uniform",                                      "log-uniform"]          # params priors for marginalization
-        params_islog   = [True,                        False,                                             True,                                         False,                                 True,                                                      True,                                            True,                                               True]                   # params space (linspace or logspace)
-        params_isint   = [True,                        False,                                             False,                                        False,                                 False,                                                     False,                                           False,                                              True]                   # params rounded format
-        params_names   = ["R",                         "l0 [µm]",                                         "Dl [µm]",                                    "r_WFE",                               "IWA [lambda0/D]",                                         "trans_instru [e-/ph]",                          "sigma_m [%]",                                      "FoV [mas]"]            # params names
-        params_names_l = [r"$R$",                      r"$\lambda_0$  [µm]",                              r"$\Delta\lambda$ [µm]",                      r"$r_{\mathrm{WFE}}$",                 r"IWA [lambda0/D]",                                        r"$\gamma_{instru}$ [e-/ph]",                    r"$\sigma_m$ [%]",                                  r"$FoV$ [mas]"]         # params labels
-        params_names_L = [r"Spectral resolution $R$",  r"Bandwidth central wavelength $\lambda_0$ [µm]",  r"Spectral bandwidth $\Delta\lambda$ [µm]",  r"Relative AO WFE $r_{\mathrm{WFE}}$", r"Coronagraph FPM radius [$\lambda_{0,\mathrm{band}}/D$]", r"Instrumental transmission $\gamma_{instru}$",  rf"{residuals} residual amplitude $\sigma_m$ [%]",  r"Field of View [mas]"]  # params detailed labels
+        params         = [R,                           l0,                                                Dl,                                           r_WFE,                                IWA,                              trans_instru,                                    100*sigma_m,                                        FoV]                    # params axis
+        params_ranges  = [R_plot,                      l0_plot,                                           Dl_plot,                                      r_WFE_plot,                           IWA_plot,                         trans_instru_plot,                               sigma_m_plot,                                       FoV_plot]               # Plot parameter selections (scalar, range or None)
+        params_priors  = ["log-uniform",               "uniform",                                         "log-uniform",                                "uniform",                            "log-uniform",                    "log-uniform",                                   "log-uniform",                                      "log-uniform"]          # params priors for marginalization
+        params_islog   = [True,                        False,                                             True,                                         False,                                True,                             True,                                            True,                                               True]                   # params space (linspace or logspace)
+        params_isint   = [True,                        False,                                             False,                                        False,                                False,                            False,                                           False,                                              True]                   # params rounded format
+        params_names   = ["R",                         "l0 [µm]",                                         "Dl [µm]",                                    "r_WFE",                              "IWA [lambda0/D]",                "trans_instru [e-/ph]",                          "sigma_m [%]",                                      "FoV [mas]"]            # params names
+        params_names_l = [r"$R$",                      r"$\lambda_0$  [µm]",                              r"$\Delta\lambda$ [µm]",                      r"$r_{\mathrm{WFE}}$",                r"IWA [lambda0/D]",               r"$\gamma_{instru}$ [e-/ph]",                    r"$\sigma_m$ [%]",                                  r"$FoV$ [mas]"]         # params labels
+        params_names_L = [r"Spectral resolution $R$",  r"Bandwidth central wavelength $\lambda_0$ [µm]",  r"Spectral bandwidth $\Delta\lambda$ [µm]",  r"Relative AO WFE $r_{\mathrm{WFE}}$", r"Coronagraph IWA [$\lambda/D$]", r"Instrumental transmission $\gamma_{instru}$",  rf"{residuals} residual amplitude $\sigma_m$ [%]",  r"Field of View [mas]"]  # params detailed labels
 
     elif instru_type == "imager":
         params         = [l0,                                                Dl,                                         r_WFE,                                 IWA,                                                        trans_instru,                                    100*sigma_m,                                        FoV]                    # params axis
@@ -842,6 +843,24 @@ def main():
         used                = prepared[3]
         params_ranges[i]    = (used, used) if prepared[2] else used
     print()
+
+
+
+    # Convert the WFE coordinate for global plots only (population_axes and
+    # plot_prepared retain the original relative WFE coordinate).
+    WFE_plot_name = "r_WFE"
+    WFE_plot_ref  = r_WFE_ref
+    if WFE_ref_nm is not None:
+        if not np.isfinite(WFE_ref_nm) or WFE_ref_nm <= 0:
+            raise ValueError("WFE_ref_nm must be positive and finite, or None.")
+        idx_WFE = params_names.index("r_WFE")
+        params[idx_WFE] = params[idx_WFE] * WFE_ref_nm
+        params_ranges[idx_WFE] = tuple(v * WFE_ref_nm for v in params_ranges[idx_WFE])
+        WFE_plot_name = "WFE [nm RMS]"
+        WFE_plot_ref  = r_WFE_ref * WFE_ref_nm
+        params_names[idx_WFE]   = WFE_plot_name
+        params_names_l[idx_WFE] = r"$\mathrm{WFE}_{\mathrm{eq}}$ [nm RMS]"
+        params_names_L[idx_WFE] = "Equivalent AO WFE [nm RMS]"
 
 
 
@@ -895,7 +914,7 @@ def main():
                     valid_windows_reduced = np.take(valid_windows_reduced, 0, axis=idim)
 
         # Plot order: display r_WFE and IWA in the last panels when present
-        dims_last  = [next((idim for idim, name in enumerate(params_names) if key in name), None) for key in ("r_WFE", "IWA")]
+        dims_last  = [next((idim for idim, name in enumerate(params_names) if key in name), None) for key in (WFE_plot_name, "IWA")]
         dims_last  = [idim for idim in dims_last if idim is not None]
         plot_order = [idim for idim in range(Ndim) if idim not in dims_last] + dims_last
 
@@ -1108,8 +1127,8 @@ def main():
             r  = ipanel // ncols
             t  = ipanel % ncols
             ax = axes[r, t]
-            ax.tick_params(axis="both", which="major", labelsize=fontsize)
-
+            ax.tick_params(axis="both", which="major", labelsize=fontsize+2, length=10, width=2.0)
+            ax.tick_params(axis="both", which="minor", length=5, width=2.0)
             ax.grid(which="major", linestyle="--", linewidth=0.7, alpha=0.45)
             ax.grid(which="minor", linestyle=":",  linewidth=0.4, alpha=0.25)
 
@@ -1135,12 +1154,12 @@ def main():
                 ax.xaxis.set_minor_formatter(NullFormatter())
             else:
                 ax.xaxis.set_minor_locator(AutoMinorLocator(2))
-            ax.set_xlabel(params_names_L[idim], fontsize=fontsize + 4, labelpad=10)
+            ax.set_xlabel(params_names_L[idim], fontsize=fontsize+4, labelpad=10)
             if t == 0:
                 if gain:
-                    ax.set_ylabel("Detection probability\ngain [%]", fontsize=fontsize + 4, labelpad=10)
+                    ax.set_ylabel("Detection probability\ngain [%]", fontsize=fontsize+4, labelpad=10)
                 else:
-                    ax.set_ylabel("Yield (number of planets detected)", fontsize=fontsize + 4, labelpad=10)
+                    ax.set_ylabel("Yield (number of planets detected)", fontsize=fontsize+4, labelpad=10)
             else:
                 ax.tick_params(labelleft=False)
 
@@ -1160,21 +1179,21 @@ def main():
             if params_names[idim] == "sigma_m [%]" and post_processing == "MM":
                 x0 = 1.0 # [%]
                 ax.axvline(x0, c="k", ls="--", lw=lw)
-                ax.annotate("JWST/MIRI/MRS", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
+                ax.annotate("JWST/MIRI/MRS", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize+4, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
             if params_names[idim] == "sigma_m [%]" and post_processing == "DI":
                 x0 = 0.1  # [%] = 1e-3 in fractional units with VLT/SPHERE PACO
                 ax.axvline(x0, c="k", ls="--", lw=lw)
-                ax.annotate("Optimistic on-sky DI", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
+                ax.annotate("Optimistic on-sky DI", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize+4, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
 
             # r_WFE and IWA ref values
-            if params_names[idim] == "r_WFE":
-                x0 = r_WFE_ref # [dimensionless]
+            if params_names[idim] == WFE_plot_name:
+                x0 = WFE_plot_ref # in the selected plot units
                 ax.axvline(x0, c="k", ls="--", lw=lw)
-                ax.annotate("Nominal AO perf.", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
+                ax.annotate("Nominal AO perf.", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize+4, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
             if params_names[idim] == "IWA [lambda0/D]":
                 x0 = IWA_ref  # [lambda0_band/D]
                 ax.axvline(x0, c="k", ls="--", lw=lw)
-                ax.annotate("PCS nominal FPM", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
+                ax.annotate("PCS nominal FPM", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize+4, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
 
         # Turn off unused panels
         for k in range(Ndim, nrows * ncols):
@@ -1193,7 +1212,8 @@ def main():
         quantity_name = "detection probability gain" if gain else "detection yield"
         title         = f"ELT/{instru} {quantity_name} in {exposure_time/60:.0f}hr - {instru_type} with {post_processing}"
         title        += f"\n{N_PT} {table_type.replace('Archive', 'known').replace('Simulated', 'simulated')} planets"
-        fig.suptitle(title, fontsize=fontsize + 6, weight="bold", y=1.00, linespacing=1.6)
+        title         = f"ELT/{instru} | {post_processing} | {regime_label.upper()} LIGHT"
+        fig.suptitle(title, fontsize=fontsize+10, y=1.00, linespacing=1.6)
         fig.tight_layout(h_pad=3.0, w_pad=3.0)
         fig.savefig(sim_dir_concept / f"ELT_{instru}_{instru_type}_{post_processing}_detection_{table_type}_{light_regime_plot}_Pdet.png", bbox_inches="tight", dpi=dpi_fig)
         plt.show(block=False)
@@ -1238,9 +1258,10 @@ def main():
                 r  = ipanel // ncols
                 t  = ipanel % ncols
                 ax = axes[r, t]
+                ax.tick_params(axis="both", which="major", labelsize=fontsize+2, length=10, width=2.0)
+                ax.tick_params(axis="both", which="minor", length=5, width=2.0)
                 ax.grid(which="major", linestyle="--", linewidth=0.7, alpha=0.45)
                 ax.grid(which="minor", linestyle=":",  linewidth=0.4, alpha=0.25)
-                ax.tick_params(axis="both", which="major", labelsize=fontsize)
 
                 # Compute all curves (before normalizing them to the panel maximum if gain)
                 curves = []
@@ -1301,8 +1322,8 @@ def main():
                     ax.annotate("Optimistic on-sky DI", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
 
                 # r_WFE and IWA ref values
-                if params_names[idim] == "r_WFE":
-                    x0 = r_WFE_ref # [dimensionless]
+                if params_names[idim] == WFE_plot_name:
+                    x0 = WFE_plot_ref # in the selected plot units
                     ax.axvline(x0, c="k", ls="--", lw=lw)
                     ax.annotate("Nominal AO perf.", xy=(x0, 0.5), xycoords=("data", "axes fraction"), xytext=(6, 0), textcoords="offset points", rotation=270, va="center", ha="left", fontsize=fontsize, color="k", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.85), zorder=5, clip_on=True)
                 if params_names[idim] == "IWA [lambda0/D]":
@@ -1362,7 +1383,7 @@ def main():
         if post_processing == "MM": #instru_type == "IFU":
             spec_plot      = [1_000, 3_000, 10_000, 30_000, 100_000]
             spec_plot      = [50_000, 75_000, 100_000, 150_000, 200_000]
-            idx_spec       = next((idx for idx, name in enumerate(params_names) if "R" in name), None)
+            idx_spec       = next((idx for idx, name in enumerate(params_names) if name == "R"), None)
             spec_axis_name = "Resolution"
         else:
             spec_plot      = [0.1, 0.3, 1.0, 3.0, 10.0]
@@ -1464,4 +1485,3 @@ if __name__ == "__main__":
         mp.freeze_support() # for Windows
     _out = main()
     globals().update(_out)
-
