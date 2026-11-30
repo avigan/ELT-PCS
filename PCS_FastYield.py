@@ -138,8 +138,8 @@ def main():
     # IWA_min, IWA_max     = IWA_ref, IWA_ref
 
     # Exploratory (extrapolated) ranges:
-    r_WFE_min, r_WFE_max = 0.5, 2.0
-    IWA_min, IWA_max     = 1.0, 5.0
+    r_WFE_min, r_WFE_max = 0.1, 10.0
+    IWA_min, IWA_max     = 0.1, 10.0
 
     # --- Plots configuration ---
     plot_global_results = True
@@ -462,10 +462,10 @@ def main():
         # Retrieving PSF data and axis (HARD CODED RANGES...)
         l0_min_PSF              = 0.5   # [µm]; exact PCS SUMMARY FITS suffix
         l0_max_PSF              = 2.5   # [µm]
-        r_WFE_min_PSF           = 0.2   # [dimensionless]
-        r_WFE_max_PSF           = 2.0   # [dimensionless]
-        IWA_min_PSF             = 1.0   # [lambda0_band/D]
-        IWA_max_PSF             = 5.0   # [lambda0_band/D]
+        r_WFE_min_PSF           = 0.1   # [dimensionless]
+        r_WFE_max_PSF           = 10.0  # [dimensionless]
+        IWA_min_PSF             = 0.1   # [lambda0_band/D]
+        IWA_max_PSF             = 10.0  # [lambda0_band/D]
         mag_star_min_PSF        = 0     # [dimensionless]
         mag_star_max_PSF        = 10    # [dimensionless]
         sep_max_PSF             = 1_000 # [mas]
