@@ -77,8 +77,8 @@ output_dir.mkdir(parents=True, exist_ok=True)
 # Output ranges: intentionally kept identical to the ranges currently hard-coded
 # in PCS_FastYield.py.
 lmin, lmax                 = 0.5, 2.5       # [um]
-r_WFE_min, r_WFE_max       = 0.2, 2.0       # [dimensionless]
-IWA_min, IWA_max           = 1.0, 5.0       # [lambda0_band/D]
+r_WFE_min, r_WFE_max       = 0.1, 10.       # [dimensionless]
+IWA_min, IWA_max           = 0.1, 10.       # [lambda0_band/D]
 mag_star_min, mag_star_max = 0, 10
 sep_max                    = 1_000          # [mas]
 
