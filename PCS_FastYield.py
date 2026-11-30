@@ -44,7 +44,7 @@ import getpass
 
 
 # Parameters for multiprocessing
-nproc     = max(cpu_count()-1, 1)
+nproc     = max((getattr(os, "process_cpu_count", cpu_count)() or 1)-1, 1) # CPU ceiling; RAM determines actual workers
 chunksize = 8
 
 
@@ -411,7 +411,8 @@ def main():
         if p.exists():
             p.unlink()
 
-    do_new = force_new_calc or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
+    complete_path = sim_dir_concept / f"{suffix}_complete.flag"
+    do_new = force_new_calc or (not complete_path.exists()) or (not signal_path.exists()) or (not sigma_halo_2_path.exists()) or (not sigma_bkg_2_path.exists()) or (not DIT_path.exists())
     if instru_type == "IFU":
         do_new = do_new or (not sigma_syst_base_2_path.exists())
 
@@ -439,10 +440,11 @@ def main():
     # Otherwise doing the calculations #
     ####################################
     else:
+        complete_path.unlink(missing_ok=True)
         if force_new_calc:
             print(f"\nNew FastYield ELT/{instru} calculations (forcing_new_calc=True).\n")
         else:
-            print(f"\nNew FastYield ELT/{instru} calculations (missing files).\n")
+            print(f"\nNew FastYield ELT/{instru} calculations (missing files or completion flag).\n")
 
         #
         # PSF products averaged over (l0, Dl), retaining r_WFE, IWA, WFS magnitude and separation
@@ -558,6 +560,9 @@ def main():
         if radial_transmission0_5D is not None:
             del radial_transmission0_5D
         del interp_psf, interp_core, interp_rt
+        del array, axes_psf, ww, ii, mm, ss, rest_pts, pts, density, core, profile_avg, core_avg
+        if coronagraph is not None:
+            del radial
         del PSF_profile_5D, fraction_core_5D, PSF_profile_max_4D
         gc.collect()
 
@@ -764,28 +769,25 @@ def main():
         elif instru_type == "imager":
             sigma_syst_base_2_planets = None
 
-        # Creating context
-        if sys.platform.startswith(("win", "darwin")): # Windows, MACOS
-            ctx_mp = mp.get_context("spawn")
-        else:
-            ctx_mp = mp.get_context("fork") # Linux
-
-        # Warmup for systematics in IFU
+        # Warmup for systematics in IFU (before fork, as in the original code)
         if instru_type == "IFU":
             warmup_signal_noise_numba(dtype=dtype)
 
-        # Computations
+        # RAM-aware computations: calibrate on real planets spanning the separation range.
+        # The calibration results are kept; the same planets are not computed twice.
+        order = np.argsort(separation_planets)
+        probe_indices = [int(order[i]) for i in (0, len(order)//2, len(order)-1)]
+        gc.collect()
         print()
-        with ctx_mp.Pool(processes=nproc, initializer=init_worker, initargs=(_CTX,)) as pool:
-            print(f'{tqdm_desc}:')
-            for _ in tqdm(pool.imap_unordered(func_process, range(N_PT), chunksize=chunksize), total=N_PT):
-                pass
+        fyh.run_ram_aware(func_process, init_worker, _CTX, range(N_PT), nproc,
+                          desc=tqdm_desc, probe_indices=probe_indices)
         signal_planets.flush()
         sigma_halo_2_planets.flush()
         sigma_bkg_2_planets.flush()
         DIT_planets.flush()
         if instru_type == "IFU":
             sigma_syst_base_2_planets.flush()
+        complete_path.touch() # only after ALL planets and output files are complete
 
         for p in [PSF_profile_5D_tmp_path, fraction_core_5D_tmp_path, PSF_profile_max_4D_tmp_path]:
             if p.exists():

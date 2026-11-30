@@ -24,6 +24,9 @@ from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
 # import other modules
 from tqdm import tqdm
 from multiprocessing import cpu_count
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+import time
+import psutil
 import multiprocessing as mp
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,9 +34,170 @@ import sys
 import yaml
 
 # Parameters for multiprocessing
-nproc     = max(cpu_count()-3, 1)
+nproc     = max((getattr(os, "process_cpu_count", cpu_count)() or 1)-1, 1) # CPU ceiling
 chunksize = 8
 
+
+
+# --- RAM-aware multiprocessing (shared by all PCS stages) ---
+_GiB = 1024**3
+_MiB = 1024**2
+_RAM_TASK = None
+
+
+def _init_ram_worker(initializer, ctx, func):
+    global _RAM_TASK
+    initializer(ctx)
+    _RAM_TASK = func
+
+
+def _run_ram_task(idx):
+    result = _RAM_TASK(idx)
+    # High-water RSS includes temporary allocations, even if already freed.
+    if sys.platform.startswith("win"):
+        info = psutil.Process().memory_info()
+        peak = getattr(info, "peak_wset", info.rss)
+    else:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if sys.platform != "darwin":
+            peak *= 1024  # Linux reports KiB; macOS reports bytes.
+    return result, int(peak)
+
+
+def _ram_reserve():
+    """Keep physical RAM available for the OS, other apps and allocation spikes."""
+    return max(2 * _GiB, int(0.15 * psutil.virtual_memory().total))
+
+
+def _wait_for_ram(reserve):
+    # Dirty mmap pages may need time to be written back after a pool is stopped.
+    for _ in range(40):
+        available = psutil.virtual_memory().available
+        if available > reserve + 256 * _MiB:
+            return available
+        time.sleep(0.25)
+    raise MemoryError("Insufficient available RAM to continue safely; close other applications or reduce the simulation grid.")
+
+
+def run_ram_aware(func, initializer, ctx, indices, max_workers, desc,
+                  probe_indices=None, worker_bytes=None, on_result=None):
+    """Run independent tasks with measured peak RAM, bounded submissions and a watchdog.
+
+    Completed tasks are retained, including the one-worker calibration. A task
+    interrupted by the watchdog can be repeated: all PCS tasks write their own
+    independent output slice or return a result. No simultaneous retries.
+    worker_bytes, when provided, is an estimated *budget* per worker for small
+    I/O-bound stages; otherwise measure the full peak RSS of real tasks.
+    """
+    indices = list(indices)
+    if worker_bytes is not None and worker_bytes <= 0:
+        raise ValueError("worker_bytes must be positive.")
+    if not indices:
+        return
+    remaining = set(indices)
+    if len(remaining) != len(indices):
+        raise ValueError("RAM-aware task indices must be unique.")
+    cpu_limit = (getattr(os, "process_cpu_count", cpu_count)() or 1)
+    max_workers = max(1, min(int(max_workers), cpu_limit, len(indices)))
+    reserve = _ram_reserve()
+    mp_ctx = mp.get_context("spawn" if sys.platform.startswith(("win", "darwin")) else "fork")
+    peak = 0
+
+    def run_phase(tasks, workers, progress):
+        nonlocal peak
+        task_iter = iter(tasks)
+        pending = {}
+        previous_children = {child.pid for child in mp.active_children()}
+        phase_children = []
+        executor = ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx,
+                                       initializer=_init_ram_worker,
+                                       initargs=(initializer, ctx, func))
+        stopped = False
+        failed = False
+
+        def submit_one():
+            idx = next(task_iter, None)
+            if idx is not None:
+                pending[executor.submit(_run_ram_task, idx)] = idx
+
+        try:
+            for _ in range(workers):
+                submit_one()
+            # Track the children of this phase so terminated writers cannot overlap retries.
+            phase_children = [child for child in mp.active_children() if child.pid not in previous_children]
+            while pending:
+                done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for future in done:
+                    idx = pending.pop(future)
+                    result, rss = future.result()  # raises on worker failure (including OOM)
+                    peak = max(peak, rss)
+                    if on_result is not None:
+                        on_result(result)
+                    remaining.remove(idx)
+                    progress.update(1)
+                # Check even while all workers are busy or no result is ready.
+                if psutil.virtual_memory().available < reserve:
+                    stopped = True
+                    break
+                for _ in done:
+                    submit_one()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if stopped or failed:
+                # Public immediate termination API in Python >= 3.14.
+                # Older Python versions drain the at-most-workers running tasks.
+                terminate = getattr(executor, "terminate_workers", None)
+                if terminate is not None:
+                    terminate()
+                    for child in phase_children:
+                        child.join(timeout=2)
+                        if child.is_alive():
+                            raise RuntimeError("A terminated worker has not exited; refusing to restart writers.")
+                else:
+                    executor.shutdown(wait=True, cancel_futures=True)
+            else:
+                executor.shutdown(wait=True, cancel_futures=True)
+        return not stopped
+
+    _wait_for_ram(reserve)
+    with tqdm(total=len(indices), desc=desc) as progress:
+        if worker_bytes is None:
+            probes = list(dict.fromkeys(probe_indices if probe_indices is not None else indices[:1]))
+            probes = [idx for idx in probes if idx in remaining] or indices[:1]
+            progress.write(f"RAM calibration: {len(probes)} real task(s), 1 worker")
+            if not run_phase(probes, 1, progress) and any(i in remaining for i in probes):
+                raise MemoryError("RAM reserve reached during single-worker calibration.")
+            # Full RSS is conservative under fork (shared pages can be counted twice).
+            # Safety factor also covers different spectra and unmeasured future peaks.
+            worker_bytes = max(256 * _MiB, int(1.5 * peak))
+        if not remaining:
+            return
+        available = _wait_for_ram(reserve)
+        workers = min(max_workers, len(remaining), int((available - reserve) // worker_bytes))
+        if workers < 1:
+            raise MemoryError(f"RAM budget insufficient for one worker ({worker_bytes/_GiB:.2f} GiB estimated).")
+        peak_info = f"measured peak RSS={peak/_GiB:.2f} GiB" if peak else "estimated I/O budget"
+        progress.write(f"RAM-aware pool: {workers}/{max_workers} worker(s), "
+                       f"available={available/_GiB:.2f} GiB, reserve={reserve/_GiB:.2f} GiB, "
+                       f"budget/worker={worker_bytes/_GiB:.2f} GiB, {peak_info}")
+        while remaining:
+            tasks = [idx for idx in indices if idx in remaining]
+            if run_phase(tasks, min(workers, len(tasks)), progress):
+                break
+            if not remaining:
+                break
+            if workers == 1:
+                raise MemoryError("RAM reserve reached with one worker; stopping before further allocations.")
+            workers = max(1, workers // 2)
+            available = _wait_for_ram(reserve)
+            budget_workers = int((available - reserve) // worker_bytes)
+            if budget_workers < 1:
+                raise MemoryError("RAM budget insufficient to restart even one worker.")
+            workers = min(workers, budget_workers)
+            progress.write(f"RAM pressure: restarting with {workers} worker(s); completed tasks preserved.")
 
 
 # -------------------------------------------------------------
@@ -763,15 +927,10 @@ def get_SNR(instru, instru_type, post_processing, exposure_time, min_DIT, RON0, 
     if len(detector_shape) != 2:
         raise ValueError("PCS effective detector arrays must have shape (l0, Dl).")
     snr_ctx = dict(instru_type=instru_type, post_processing=post_processing, exposure_time=dtype(exposure_time), min_DIT=np.asarray(min_DIT, dtype=dtype), RON0=np.asarray(RON0, dtype=dtype), RON_lim=np.asarray(RON_lim, dtype=dtype), is_UTR=is_UTR, DC0=np.asarray(DC0, dtype=dtype), A_FWHM=dtype(A_FWHM), sigma_m_broadcast=sigma_m_broadcast, signal_path=str(signal_path), sigma_halo_2_path=str(sigma_halo_2_path), sigma_bkg_2_path=str(sigma_bkg_2_path), DIT_path=str(DIT_path), sigma_syst_base_2_path=str(sigma_syst_base_2_path) if sigma_syst_base_2_path is not None else None, SNR_path=str(SNR_path), shape_SNR=shape_SNR, dtype=np.dtype(dtype).str, detector_shape=detector_shape)
-    if sys.platform.startswith(("win", "darwin")):
-        ctx_mp = mp.get_context("spawn")
-    else:
-        ctx_mp = mp.get_context("fork")
-
     print()
-    with ctx_mp.Pool(processes=nproc, initializer=init_worker_SNR, initargs=(snr_ctx,)) as pool:
-        for _ in tqdm(pool.imap_unordered(process_SNR, range(N_PT), chunksize=chunksize), total=N_PT, desc=f"Computing ELT/{instru}({instru_type}+{post_processing}) S/N for each planet and parameters set",):
-            pass
+    # SNR is bandwidth-bound; use the measured cost of a real planet slice.
+    run_ram_aware(process_SNR, init_worker_SNR, snr_ctx, range(N_PT), nproc,
+                  desc=f"Computing ELT/{instru}({instru_type}+{post_processing}) S/N for each planet and parameters set")
     SNR_planets.flush()
 
     return SNR_planets
@@ -817,7 +976,7 @@ def get_mask_detections(SNR_planets, SNR_thr, sim_dir, suffix, target_chunk_mb=2
     bytes_per_snr    = np.dtype(SNR_planets.dtype).itemsize
     bytes_per_bool   = np.dtype(bool).itemsize
     bytes_per_planet = grid_size * (bytes_per_snr + bytes_per_bool)
-    target_bytes     = int(target_chunk_mb * 1024**2)
+    target_bytes     = min(int(target_chunk_mb * _MiB), 128 * _MiB, max(1, (psutil.virtual_memory().available - _ram_reserve()) // 4))
     chunk_size       = int(max(1, target_bytes // max(bytes_per_planet, 1)))
 
     # Limit concurrent memory-mapped I/O; multiprocessing is not always faster here.
@@ -827,10 +986,8 @@ def get_mask_detections(SNR_planets, SNR_thr, sim_dir, suffix, target_chunk_mb=2
     print()
     if use_parallel:
         mask_ctx = {"SNR_path": str(SNR_planets.filename), "mask_path": str(mask_detections.filename), "SNR_thr": float(SNR_thr)}
-        ctx_mp = mp.get_context("spawn" if sys.platform.startswith(("win", "darwin")) else "fork")
-        with ctx_mp.Pool(processes=workers, initializer=init_worker_mask, initargs=(mask_ctx,)) as pool:
-            for _ in tqdm(pool.imap_unordered(process_mask, range(N_PT), chunksize=chunksize), total=N_PT, desc="Building mask_detections"):
-                pass
+        run_ram_aware(process_mask, init_worker_mask, mask_ctx, range(N_PT), workers,
+                      desc="Building mask_detections", worker_bytes=max(256 * _MiB, 2 * bytes_per_planet))
     else:
         for i0 in tqdm(range(0, N_PT, chunk_size), desc="Building mask_detections"):
             i1                     = min(i0 + chunk_size, N_PT)
@@ -914,8 +1071,9 @@ def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=
     if use_parallel:
         # Each worker holds one uint32 grid plus input chunks capped near 128 MiB
         # (or one full planet slice when a single slice exceeds this limit).
-        worker_chunk_mb   = min(target_chunk_mb, 128)
-        worker_chunk_size = max(1, int(worker_chunk_mb * 1024**2 // max(grid_size, 1)))
+        worker_chunk_bytes = min(int(target_chunk_mb * _MiB), 128 * _MiB,
+                                 max(1, (psutil.virtual_memory().available - _ram_reserve()) // (4 * workers)))
+        worker_chunk_size = max(1, worker_chunk_bytes // max(grid_size, 1))
 
         if jump_before_tqdm:
             print()
@@ -927,15 +1085,17 @@ def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=
             buckets.flush()
 
             pdet_ctx = {"mask_path": str(mask_detections.filename), "buckets_path": str(buckets_path), "groups": groups, "shape_grid": shape_grid, "chunk_size": worker_chunk_size}
-            ctx_mp   = mp.get_context("spawn" if sys.platform.startswith(("win", "darwin")) else "fork")
-            with ctx_mp.Pool(processes=workers, initializer=init_worker_Pdet, initargs=(pdet_ctx,)) as pool:
-                for _ in tqdm(pool.imap_unordered(process_Pdet_bucket, active, chunksize=1), total=len(active), desc="Computing detection probability by FoV bins"):
-                    pass
+            run_ram_aware(process_Pdet_bucket, init_worker_Pdet, pdet_ctx, active, workers,
+                          desc="Computing detection probability by FoV bins",
+                          worker_bytes=max(256 * _MiB, 2 * worker_chunk_size * grid_size + 12 * grid_size))
 
             # A planet entering at p0 contributes to every FoV bin >= p0.
             # uint64 accumulation is consistent with NumPy's default cumsum on uint32.
-            counts = np.cumsum(buckets, axis=0, dtype=np.uint64)
-            Pdet   = np.ascontiguousarray(np.moveaxis(counts, 0, -1) / N_PT, dtype=dtype)
+            Pdet = np.empty(shape_grid + (N_FoV,), dtype=dtype)
+            counts = np.zeros(shape_grid, dtype=np.uint64)
+            for p in range(N_FoV):
+                counts += buckets[p]
+                Pdet[..., p] = counts / N_PT
             del counts, buckets
 
         return apply_validity_mask(Pdet)
@@ -947,7 +1107,7 @@ def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=
     # only one boolean chunk is materialized now
     bytes_per_bool   = np.dtype(bool).itemsize
     bytes_per_planet = grid_size * bytes_per_bool
-    target_bytes     = int(target_chunk_mb * 1024**2)
+    target_bytes     = min(int(target_chunk_mb * _MiB), 128 * _MiB, max(1, (psutil.virtual_memory().available - _ram_reserve()) // 4))
     chunk_size       = int(max(1, target_bytes // max(bytes_per_planet, 1)))
 
     if jump_before_tqdm:
@@ -966,9 +1126,12 @@ def get_Pdet(mask_detections, FoV, p0_FoV, dtype, indices=None, target_chunk_mb=
             buckets[..., p] += mask_chunk[m].sum(axis=0, dtype=np.uint32)
 
     # A planet with gating index p0 contributes to all FoV bins with index >= p0
-    N_detections = np.cumsum(buckets, axis=-1)
-
-    return apply_validity_mask((N_detections / N_PT).astype(dtype))
+    Pdet = np.empty(shape_grid + (N_FoV,), dtype=dtype)
+    counts = np.zeros(shape_grid, dtype=np.uint64)
+    for p in range(N_FoV):
+        counts += buckets[..., p]
+        Pdet[..., p] = counts / N_PT
+    return apply_validity_mask(Pdet)
 
 
 
@@ -1502,16 +1665,12 @@ def get_population_results(instru_type, signal_planets, sigma_halo_2_planets, si
     n_planets = len(separation_planets)
     results   = np.full((n_planets, 6), np.nan, dtype=float)
     workers   = max(1, min(n_planets, (cpu_count() - 3 if nproc is None else nproc)))
-    if workers == 1:
-        init_worker_population(ctx)
-        for i in tqdm(range(n_planets), desc="Computing population diagnostics"):
-            idx, values  = process_population(i)
-            results[idx] = values
-    else:
-        mp_ctx = mp.get_context("spawn" if sys.platform.startswith(("win", "darwin")) else "fork")
-        with mp_ctx.Pool(processes=workers, initializer=init_worker_population, initargs=(ctx,)) as pool:
-            for idx, values in tqdm(pool.imap_unordered(process_population, range(n_planets), chunksize=chunksize), total=n_planets, desc="Computing population diagnostics"):
-                results[idx] = values
+    def store_result(result):
+        idx, values = result
+        results[idx] = values
+
+    run_ram_aware(process_population, init_worker_population, ctx, range(n_planets), workers,
+                  desc="Computing population diagnostics", on_result=store_result)
 
     labels          = np.array(["Stellar halo", "Background", "Read noise", "Dark current", "Systematics"], dtype=object)
     noise           = results[:, 1:]
