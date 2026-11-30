@@ -109,8 +109,8 @@ def main():
     apodizer           = "NO_SP"                               # Shaped pupil mask (NO_SP => no mask)
     strehl             = "Q2"                                  # Sky atmospheric condition (1st quartile, 2nd, etc.)
     band_WFS           = "z"                                   # Photometric band of the stellar magnitude axis (WFS) in the PCS PSF simulations
-    SNR_thr            = 3                                     # Detection threshold
-    exposure_time      = 10*60                                 # Total exposure time per planet [mn]
+    SNR_thr            = 1                                     # Detection threshold
+    exposure_time      = 100*60                                 # Total exposure time per planet [mn]
     force_new_calc     = False                                 # Forcing new simulations calculations
     thermal_model      = "None"                                # Model for the thermal spectrum of the planet ("auto", "None", "BT-Settl", "Exo-REM", "SONORA", "PICASO", "Saumon", etc.)
     reflected_model    = "auto"                                # Model for the albedo of the planet ("auto", "tellurics", "flat", "PICASO")
@@ -163,25 +163,25 @@ def main():
     # [min, max] = marginalized range (weighted average)
     # None       = full simulated parameter range [min, max]
 
-    # VRIz
-    R_plot            = 80_000           # [dimensionless]
-    l0_plot           = 0.74             # [µm]
-    Dl_plot           = 0.48             # [µm]
-    r_WFE_plot        = 1.0              # [dimensionless]
-    IWA_plot          = IWA_ref          # [lambda0_band/D]
-    trans_instru_plot = 0.25             # [e-/ph]
-    sigma_m_plot      = 0.01             # [%]
-    FoV_plot          = 300              # [mas]
+    # # VRIz
+    # R_plot            = 80_000           # [dimensionless]
+    # l0_plot           = 0.74             # [µm]
+    # Dl_plot           = 0.48             # [µm]
+    # r_WFE_plot        = 1.0              # [dimensionless]
+    # IWA_plot          = IWA_ref          # [lambda0_band/D]
+    # trans_instru_plot = 0.25             # [e-/ph]
+    # sigma_m_plot      = 0.01             # [%]
+    # FoV_plot          = 300              # [mas]
 
     # Full range
-    # R_plot            = None           # [dimensionless]
-    # l0_plot           = None           # [µm]
-    # Dl_plot           = None           # [µm]
-    # r_WFE_plot        = None           # [dimensionless]
-    # IWA_plot          = None           # [lambda0_band/D]
-    # trans_instru_plot = None           # [e-/ph]
-    # sigma_m_plot      = None           # [%]
-    # FoV_plot          = None           # [mas]
+    R_plot            = None                          # [dimensionless]
+    l0_plot           = None                          # [µm]
+    Dl_plot           = None                          # [µm]
+    r_WFE_plot        = None                          # [dimensionless]
+    IWA_plot          = None                       # [lambda0_band/D]
+    trans_instru_plot = None                          # [e-/ph]
+    sigma_m_plot      = instrument_concept['σ_m_min'] # [%]
+    FoV_plot          = instrument_concept['FoV_max'] # [mas]
 
     # Choose which planet population (thermal/reflected) to plot (defined in the 'band_plot').
     # NB: if thermal_model = "None", light_regime_plot will be forced to be "reflected" (and vice versa)
@@ -1164,9 +1164,9 @@ def main():
                 ax.tick_params(labelleft=False)
 
             # Planet-type legend
-            if ipanel ==2:
+            if ipanel == 0:
                 handles_ptype = [Line2D([], [], ls="", marker=marker_ptypes[ptype], ms=ms, markerfacecolor="white", markeredgewidth=1.5, color="k", label=f"{label_ptypes[ptype]}") for ipt, ptype in enumerate(ptypes)]
-                leg_ptype = ax.legend(handles=handles_ptype, fontsize=fontsize, loc="upper left", frameon=True, edgecolor="gray", facecolor="white")#, title="Planet type", title_fontsize=fontsize + 4)
+                leg_ptype = ax.legend(handles=handles_ptype, fontsize=fontsize, loc="lower right", frameon=True, edgecolor="gray", facecolor="white")#, title="Planet type", title_fontsize=fontsize + 4)
                 ax.add_artist(leg_ptype)
 
             # Planet-regime legend
